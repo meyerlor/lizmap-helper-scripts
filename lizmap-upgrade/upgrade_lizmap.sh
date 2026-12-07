@@ -53,15 +53,48 @@ create_backup() {
     local instance_path="$1"
     local backup_dir="${instance_path}_backup_$(date +%Y%m%d_%H%M%S)"
     
-    print_status "Creating backup at: $backup_dir"
+    # Messages go to stderr: stdout is captured by the caller as the path
+    print_status "Creating backup at: $backup_dir" >&2
     cp -r "$instance_path" "$backup_dir"
-    
+
     if [[ $? -eq 0 ]]; then
-        print_success "Backup created successfully"
+        print_success "Backup created successfully" >&2
         echo "$backup_dir"
     else
-        print_error "Failed to create backup"
+        print_error "Failed to create backup" >&2
         exit 1
+    fi
+}
+
+# Function to check the admin "Theme" (Administration > Theme) of an instance.
+# The settings live in the [theme] section of var/config/lizmapConfig.ini.php,
+# but the web client only applies them through the generated file
+# var/lizmap-theme-config/theme.css (plus the uploaded logo/background images
+# in the same folder). Sets THEME_PROBLEMS to the number of missing files.
+check_theme() {
+    local var_path="$1/lizmap/var"
+    local label="$2"
+    local ini="$var_path/config/lizmapConfig.ini.php"
+    local theme_dir="$var_path/lizmap-theme-config"
+    THEME_PROBLEMS=0
+
+    [[ -f "$ini" ]] || return 0
+    local section
+    section=$(sed -n '/^\[theme\]/,/^\[/{/^\[/d;p}' "$ini")
+    [[ -n "$(printf '%s' "$section" | tr -d '[:space:]')" ]] || return 0
+
+    local key val
+    for key in headerLogo headerBackgroundImage; do
+        val=$(printf '%s\n' "$section" | sed -n "s/^${key}[[:space:]]*=[[:space:]]*//p" | head -1 | sed 's/^"\(.*\)"[[:space:]]*$/\1/')
+        if [[ -n "$val" && ! -f "$theme_dir/$val" ]]; then
+            print_warning "[$label] Theme $key '$val' is set but missing in $theme_dir"
+            THEME_PROBLEMS=$((THEME_PROBLEMS + 1))
+        fi
+    done
+
+    if [[ ! -s "$theme_dir/theme.css" ]]; then
+        print_warning "[$label] Theme is configured but $theme_dir/theme.css is missing -> colors/logo are not applied (open Administration > Theme and save once to regenerate it)"
+        THEME_PROBLEMS=$((THEME_PROBLEMS + 1))
     fi
 }
 
@@ -75,19 +108,20 @@ preserve_files() {
     # Create temporary preservation directory
     mkdir -p "$temp_dir/preserved"
     
-    # Preserve lizmap configuration
-    if [[ -d "$instance_path/lizmap/var/config" ]]; then
-        cp -r "$instance_path/lizmap/var/config" "$temp_dir/preserved/"
-        print_status "Preserved lizmap configuration"
-    fi
-
-    # Preserve admin-uploaded header/logo/background images and theme config
-    # (set via the admin UI: header logo, header background image, etc.).
-    # Stored under lizmap/var/lizmap-theme-config/ and referenced by
-    # lizmapTheme.class.php — without this, custom branding is lost on upgrade.
-    if [[ -d "$instance_path/lizmap/var/lizmap-theme-config" ]]; then
-        cp -r "$instance_path/lizmap/var/lizmap-theme-config" "$temp_dir/preserved/"
-        print_status "Preserved lizmap theme config (header/logo/background)"
+    # Preserve the WHOLE lizmap/var directory (everything except PHP
+    # sessions). It only holds instance state, never upstream code:
+    #   config/               lizmapConfig.ini.php incl. the [theme] section
+    #                         (colors, logo names, additional CSS), profiles...
+    #   lizmap-theme-config/  theme.css generated from the admin "Theme" page
+    #                         + uploaded header logo / background images
+    #   themes/, overloads/   Jelix per-instance theme/template overrides
+    #   db/, log/, uploads/, mails/
+    # Picking single sub-folders lost the admin theme (theme.css + logos)
+    # whenever a folder was missed; the colors stayed in the ini but were
+    # no longer applied because theme.css is only rewritten on an admin save.
+    if [[ -d "$instance_path/lizmap/var" ]]; then
+        rsync -a --exclude='/sessions/' "$instance_path/lizmap/var/" "$temp_dir/preserved/var/"
+        print_status "Preserved lizmap/var (config, theme, db, logs, uploads, overrides)"
     fi
 
     # Preserve my-packages (custom Composer packages added per-instance)
@@ -95,18 +129,22 @@ preserve_files() {
         cp -r "$instance_path/lizmap/my-packages" "$temp_dir/preserved/"
         print_status "Preserved my-packages"
     fi
-    
-    # Preserve database
-    if [[ -f "$instance_path/lizmap/var/db/jauth.db" ]]; then
-        cp "$instance_path/lizmap/var/db/jauth.db" "$temp_dir/preserved/"
-        print_status "Preserved authentication database"
+
+    # Preserve non-upstream folders in lizmap/install (e.g. a repository
+    # path like lizmap/install/<name>/ holding QGIS projects). restore_files
+    # already restores $temp_dir/preserved/install, but nothing filled it,
+    # so such data was deleted together with the old lizmap/ folder.
+    if [[ -d "$instance_path/lizmap/install" ]]; then
+        while IFS= read -r -d '' install_dir; do
+            case "$(basename "$install_dir")" in
+                tools|uninstall) continue ;;   # shipped by upstream
+            esac
+            mkdir -p "$temp_dir/preserved/install"
+            cp -a "$install_dir" "$temp_dir/preserved/install/"
+            print_status "Preserved custom install folder: $(basename "$install_dir")"
+        done < <(find "$instance_path/lizmap/install" -mindepth 1 -maxdepth 1 -type d -print0)
     fi
-    
-    if [[ -f "$instance_path/lizmap/var/db/logs.db" ]]; then
-        cp "$instance_path/lizmap/var/db/logs.db" "$temp_dir/preserved/"
-        print_status "Preserved logs database"
-    fi
-    
+
     # Preserve admin-added custom themes only (NOT the upstream 'default'
     # theme, which must be replaced by every upgrade so default-theme
     # changes shipped with the new Lizmap version take effect).
@@ -148,13 +186,6 @@ preserve_files() {
         print_status "Preserved AltiProfil"
     fi
     
-    # Preserve log files
-    if [[ -d "$instance_path/lizmap/var/log" ]]; then
-        cp -r "$instance_path/lizmap/var/log" "$temp_dir/preserved/"
-        print_status "Preserved log files"
-    fi
-    
-    
     # Preserve custom lizmap modules
     if [[ -d "$instance_path/lizmap/lizmap-modules" ]]; then
         cp -r "$instance_path/lizmap/lizmap-modules" "$temp_dir/preserved/"
@@ -190,17 +221,12 @@ restore_files() {
     
     print_status "Restoring preserved files..."
     
-    # Restore configuration
-    if [[ -d "$temp_dir/preserved/config" ]]; then
-        cp -r "$temp_dir/preserved/config" "$instance_path/lizmap/var/"
-        print_status "Restored lizmap configuration"
-    fi
-
-    # Restore admin-uploaded header/logo/background images and theme config
-    if [[ -d "$temp_dir/preserved/lizmap-theme-config" ]]; then
-        rm -rf "$instance_path/lizmap/var/lizmap-theme-config"
-        cp -r "$temp_dir/preserved/lizmap-theme-config" "$instance_path/lizmap/var/"
-        print_status "Restored lizmap theme config (header/logo/background)"
+    # Restore lizmap/var on top of the fresh skeleton from the zip: every
+    # old file wins, new skeleton files (.empty etc.) are kept.
+    if [[ -d "$temp_dir/preserved/var" ]]; then
+        mkdir -p "$instance_path/lizmap/var"
+        rsync -a "$temp_dir/preserved/var/" "$instance_path/lizmap/var/"
+        print_status "Restored lizmap/var (config, theme, db, logs, uploads, overrides)"
     fi
 
     # Restore my-packages
@@ -208,18 +234,7 @@ restore_files() {
         cp -r "$temp_dir/preserved/my-packages" "$instance_path/lizmap/"
         print_status "Restored my-packages"
     fi
-    
-    # Restore databases
-    if [[ -f "$temp_dir/preserved/jauth.db" ]]; then
-        cp "$temp_dir/preserved/jauth.db" "$instance_path/lizmap/var/db/"
-        print_status "Restored authentication database"
-    fi
-    
-    if [[ -f "$temp_dir/preserved/logs.db" ]]; then
-        cp "$temp_dir/preserved/logs.db" "$instance_path/lizmap/var/db/"
-        print_status "Restored logs database"
-    fi
-    
+
     # Restore admin-added themes (the upstream 'default' theme intentionally
     # never enters $temp_dir/preserved/themes during preserve_files, so it
     # is left alone here and serves the freshly extracted version).
@@ -246,12 +261,6 @@ restore_files() {
         cp -r "$temp_dir/preserved/www/altiprofil" "$instance_path/lizmap/www/"
         print_status "Restored AltiProfil"
     fi
-    # Restore logs
-    if [[ -d "$temp_dir/preserved/log" ]]; then
-        cp -r "$temp_dir/preserved/log" "$instance_path/lizmap/var/"
-        print_status "Restored log files"
-    fi
-    
     # Restore GIS data in install directory
     if [[ -d "$temp_dir/preserved/install" ]]; then
         # Create install directory if it doesn't exist in new version
@@ -384,6 +393,11 @@ main() {
    #    exit 0
    #fi
     
+    # Check the admin theme before touching anything, so problems that
+    # already existed are not blamed on this upgrade
+    check_theme "$INSTANCE_PATH" "before upgrade"
+    THEME_PROBLEMS_BEFORE=$THEME_PROBLEMS
+
     # Create temporary directory
     TEMP_DIR=$(mktemp -d)
     print_status "Using temporary directory: $TEMP_DIR"
@@ -409,7 +423,11 @@ main() {
     
     # Restore preserved files
     restore_files "$INSTANCE_PATH" "$TEMP_DIR"
-    
+
+    # Verify the admin theme survived the file swap
+    check_theme "$INSTANCE_PATH" "after upgrade"
+    THEME_PROBLEMS_AFTER=$THEME_PROBLEMS
+
     # Remove installer state so installer.php runs a fresh install
     rm -f "$INSTANCE_PATH/lizmap/var/config/installer.ini.php"
     
@@ -436,6 +454,11 @@ main() {
     echo ""
     print_success "Lizmap upgrade completed successfully!"
     print_success "Backup created at: $BACKUP_PATH"
+    if [[ $THEME_PROBLEMS_AFTER -gt $THEME_PROBLEMS_BEFORE ]]; then
+        print_error "Custom theme files were LOST during this upgrade - copy lizmap/var/lizmap-theme-config from the backup!"
+    elif [[ $THEME_PROBLEMS_AFTER -gt 0 ]]; then
+        print_warning "Custom theme was already incomplete BEFORE this upgrade (see warnings above) - not caused by this run."
+    fi
     print_status "Please test your Lizmap instance and verify everything works correctly."
     print_status "If you encounter issues, you can restore from the backup."
     
